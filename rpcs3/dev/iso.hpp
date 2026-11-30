@@ -5,8 +5,12 @@
 #include "util/endian.hpp"
 #include "util/types.hpp"
 #include <bit>
+#include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace iso
 {
@@ -96,6 +100,7 @@ namespace iso
 		File = 1 << 2,
 		ExtAttr = 1 << 3,
 		Permissions = 1 << 4,
+		MultiExtent = 1 << 7, // Not the last extent of the file, more entries with the same name follow
 	};
 
 	constexpr DirEntryFlags operator&(DirEntryFlags lhs, DirEntryFlags rhs)
@@ -132,13 +137,6 @@ namespace iso
 			result.mtime = result.ctime;
 			result.atime = result.ctime;
 			return result;
-		}
-		fs::dir_entry to_fs_entry(std::string name) const
-		{
-			fs::dir_entry entry = {};
-			static_cast<fs::stat_t&>(entry) = to_fs_stat();
-			entry.name = std::move(name);
-			return entry;
 		}
 	};
 
@@ -204,11 +202,55 @@ namespace iso
 	};
 
 #pragma pack(pop)
+
+	struct Extent
+	{
+		u64 lba;
+		u64 length;
+	};
+
+	// Directory entry with all of its extents (files of 4 GiB and more, or split by the mastering tool)
+	struct Entry
+	{
+		DirEntry info{};
+		std::string name;
+		std::vector<Extent> extents;
+
+		bool is_directory() const
+		{
+			return (info.flags & DirEntryFlags::Directory) == DirEntryFlags::Directory;
+		}
+
+		u64 size() const
+		{
+			u64 result = 0;
+			for (const auto& extent : extents)
+			{
+				result += extent.length;
+			}
+			return result;
+		}
+
+		fs::stat_t to_fs_stat() const
+		{
+			auto result = info.to_fs_stat();
+			result.size = size();
+			return result;
+		}
+
+		fs::dir_entry to_fs_entry() const
+		{
+			fs::dir_entry result = {};
+			static_cast<fs::stat_t&>(result) = to_fs_stat();
+			result.name = name;
+			return result;
+		}
+	};
 } // namespace iso
 
 class iso_dev final : public fs::device_base
 {
-	std::unique_ptr<block_dev> m_dev;
+	std::shared_ptr<block_dev> m_dev; // Shared with the files opened from it
 	iso::DirEntry m_root_dir;
 	iso::StringEncoding m_encoding = iso::StringEncoding::ascii;
 
@@ -236,7 +278,6 @@ public:
 private:
 	bool initialize();
 
-	std::optional<iso::DirEntry> open_entry(std::string_view path);
-	std::pair<std::vector<iso::DirEntry>, std::vector<std::string>> read_dir(const iso::DirEntry& entry);
-	fs::file read_file(const iso::DirEntry& entry);
+	std::optional<iso::Entry> open_entry(std::string_view path);
+	std::vector<iso::Entry> read_dir(const iso::Entry& entry);
 };

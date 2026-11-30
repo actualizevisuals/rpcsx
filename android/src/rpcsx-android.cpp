@@ -1,4 +1,5 @@
 #include "Crypto/unpkg.h"
+#include <cstring>
 #include <fstream>
 #include "Crypto/unself.h"
 #include "Emu/Audio/Cubeb/CubebBackend.h"
@@ -2420,7 +2421,7 @@ static bool installIso(JNIEnv *env, fs::file &&file, jlong progressId) {
 
   std::filesystem::path destinationPath =
       fs::get_config_dir() + "games/" + std::string(title_id);
-  std::size_t filesCount = 0;
+  std::uint64_t totalSize = 0;
 
   auto roots = [&] {
     std::vector<std::filesystem::path> result;
@@ -2447,7 +2448,7 @@ static bool installIso(JNIEnv *env, fs::file &&file, jlong progressId) {
           result.push_back(path / entry.name);
           workList.push_back(path / entry.name);
         } else {
-          filesCount++;
+          totalSize += entry.size;
         }
       }
     }
@@ -2455,62 +2456,117 @@ static bool installIso(JNIEnv *env, fs::file &&file, jlong progressId) {
     return result;
   }();
 
-  progress.report(0, filesCount);
+  // Encrypted images still have readable file tables and a readable PARAM.SFO,
+  // but everything else would be copied as garbage that never boots
+  {
+    fs::file eboot;
+    eboot.reset(iso.open("PS3_GAME/USRDIR/EBOOT.BIN", fs::read));
 
-  std::size_t processedFiles = 0;
+    char magic[4]{};
+    if (!eboot || eboot.read_at(0, magic, sizeof(magic)) != sizeof(magic)) {
+      progress.failure("Failed to read EBOOT.BIN in ISO");
+      return false;
+    }
+
+    if (std::memcmp(magic, "SCE\0", 4) != 0 &&
+        std::memcmp(magic, "\x7f" "ELF", 4) != 0) {
+      progress.failure("This ISO is encrypted. Only decrypted ISOs can be "
+                       "installed");
+      return false;
+    }
+  }
+
+  // Running out of space while writing is fatal, so check in advance and leave
+  // some room for the compiled code cache
+  fs::device_stat deviceStat{};
+  constexpr std::uint64_t reservedSpace = 1ull << 30;
+  if (fs::statfs(fs::get_config_dir(), deviceStat) &&
+      deviceStat.avail_free < totalSize + reservedSpace) {
+    progress.failure(fmt::format(
+        "Not enough free space: %.1f GB needed, %.1f GB available",
+        (totalSize + reservedSpace) / 1e9, deviceStat.avail_free / 1e9));
+    return false;
+  }
+
   std::error_code ec;
+  const bool isNewInstall = !std::filesystem::exists(destinationPath, ec);
+
+  // Do not leave a broken game behind
+  auto fail = [&](const std::string &message) {
+    rpcsx_android.error("ISO installation failed: %s", message);
+    if (isNewInstall) {
+      std::error_code removeError;
+      std::filesystem::remove_all(destinationPath, removeError);
+    }
+    progress.failure(message);
+    return false;
+  };
+
+  // Progress is in MiB: the UI can't handle values over 2^31
+  const jlong progressMax = std::max<jlong>(totalSize >> 20, 1) + 1;
+  std::uint64_t processedSize = 0;
+  std::uint64_t reportedStep = 0;
+  std::vector<std::uint8_t> buffer(8 * 1024 * 1024);
+
+  progress.report(0, progressMax);
 
   for (auto &root : roots) {
     auto rootDestPath = root.empty() ? destinationPath : destinationPath / root;
 
     std::filesystem::create_directories(rootDestPath, ec);
     if (ec) {
-      progress.failure(fmt::format("Failed to create dir %s: %s",
-                                   rootDestPath.string(), ec.message()));
-      return false;
+      return fail(fmt::format("Failed to create dir %s: %s",
+                              rootDestPath.string(), ec.message()));
     }
 
     fs::dir dir;
     dir.reset(iso.open_dir(root));
 
     for (auto &entry : dir) {
-      if (entry.name == "." || entry.name == "..") {
+      if (entry.name == "." || entry.name == ".." || entry.is_directory) {
         continue;
       }
 
       auto entryDestPath = rootDestPath / entry.name;
-
-      if (entry.is_directory) {
-        std::filesystem::create_directories(entryDestPath, ec);
-        if (ec) {
-          progress.failure(fmt::format("Failed to create dir %s: %s",
-                                       entryDestPath.string(), ec.message()));
-          return false;
-        }
-
-        continue;
-      }
       auto raw_file = iso.open(root / entry.name, fs::read);
 
       if (!raw_file) {
-        progress.failure(fmt::format("Failed to open file in ISO: %s",
-                                     (root / entry.name).string()));
-        return false;
+        return fail(fmt::format("Failed to open file in ISO: %s",
+                                (root / entry.name).string()));
       }
 
-      fs::file file;
-      file.reset(std::move(raw_file));
+      fs::file source;
+      source.reset(std::move(raw_file));
 
-      if (!fs::write_file(entryDestPath,
-                          fs::open_mode::create + fs::open_mode::trunc,
-                          file.to_vector<std::uint8_t>())) {
-        progress.failure(fmt::format("Failed to write file: %s, dest %s",
-                                     entryDestPath.string(),
-                                     destinationPath.string()));
-        return false;
+      fs::file destination(entryDestPath.string(), fs::rewrite);
+      if (!destination) {
+        return fail(
+            fmt::format("Failed to create file: %s", entryDestPath.string()));
       }
 
-      progress.report(processedFiles++, filesCount);
+      for (std::uint64_t offset = 0, size = source.size(); offset < size;) {
+        const auto chunk = std::min<std::uint64_t>(buffer.size(), size - offset);
+
+        if (source.read_at(offset, buffer.data(), chunk) != chunk) {
+          return fail(fmt::format("Failed to read file in ISO (incomplete "
+                                  "image?): %s",
+                                  (root / entry.name).string()));
+        }
+
+        if (destination.write(buffer.data(), chunk) != chunk) {
+          return fail(
+              fmt::format("Failed to write file: %s", entryDestPath.string()));
+        }
+
+        offset += chunk;
+        processedSize += chunk;
+
+        // Every 32 MiB is enough, each report updates a notification
+        if (const auto step = processedSize >> 25; step != reportedStep) {
+          reportedStep = step;
+          progress.report(processedSize >> 20, progressMax);
+        }
+      }
     }
   }
 
