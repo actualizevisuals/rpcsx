@@ -25,4 +25,17 @@ inline std::uint64_t get_tsc() {
 #error "Missing rx::get_tsc() implementation"
 #endif
 }
+
+// Convert a delay tuned in cycles of a ~3 GHz x86 TSC to get_tsc() ticks.
+// The AArch64 generic timer is far slower than the CPU clock (commonly 19-25
+// MHz), so using such constants directly makes every wait 100+ times longer.
+inline std::uint64_t tsc_from_cycles(std::uint64_t cycles) {
+#if defined(ARCH_ARM64)
+  std::uint64_t freq = 0;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+  return cycles * freq / 3'000'000'000ull;
+#else
+  return cycles;
+#endif
+}
 } // namespace rx

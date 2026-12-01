@@ -281,10 +281,15 @@ inline void yield() { std::this_thread::yield(); }
 
 // Synchronization helper (cache-friendly busy waiting)
 inline void busy_wait(usz cycles = 3000) {
-  const u64 stop = get_tsc() + cycles;
-  do
+  const u64 stop = get_tsc() + tsc_from_cycles(cycles);
+  do {
+#if defined(ARCH_ARM64)
+    // "yield" is a no-op on most cores, "isb" does stall for a few dozen cycles
+    __asm__ volatile("isb");
+#else
     pause();
-  while (get_tsc() < stop);
+#endif
+  } while (get_tsc() < stop);
 }
 
 // Align to power of 2

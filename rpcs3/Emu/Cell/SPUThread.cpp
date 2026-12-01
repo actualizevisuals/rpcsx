@@ -461,6 +461,17 @@ namespace vm
 
 void do_cell_atomic_128_store(u32 addr, const void* to_write);
 
+// GETLLAR spin detection: max time between two calls of the same wait loop, and the time after which busy waiting
+// is given up in favor of sleeping, in TSC ticks
+#if defined(ARCH_ARM64)
+// Scaled to the generic timer, with some margin because the cores (and waking up from sleep) are slower
+static const u64 getllar_spin_window = rx::tsc_from_cycles(4 * 5'000);
+static const u64 getllar_spin_limit = rx::tsc_from_cycles(4 * 400'000);
+#else
+constexpr u64 getllar_spin_window = 5'000;
+constexpr u64 getllar_spin_limit = 400'000;
+#endif
+
 extern thread_local u64 g_tls_fault_spu;
 
 const spu_decoder<spu_itype> s_spu_itype;
@@ -4553,7 +4564,7 @@ bool spu_thread::process_mfc_cmd()
 						if ([&]() -> bool
 							{
 								// Validation that it is indeed GETLLAR spinning (large time window is intentional)
-								if (last_getllar_addr != addr || last_getllar_gpr1 != gpr[1]._u32[3] || perf0.get() - last_gtsc >= 5'000 || (interrupts_enabled && ch_events.load().mask))
+								if (last_getllar_addr != addr || last_getllar_gpr1 != gpr[1]._u32[3] || perf0.get() - last_gtsc >= getllar_spin_window || (interrupts_enabled && ch_events.load().mask))
 								{
 									// Seemingly not
 									getllar_busy_waiting_switch = umax;
@@ -4625,7 +4636,7 @@ bool spu_thread::process_mfc_cmd()
 									}
 								}
 								// Don't be stubborn, force operating sleep if too much time has passed
-								else if (getllar_busy_waiting_switch == 1 && perf0.get() > getllar_evaluate_time && perf0.get() - getllar_evaluate_time >= 400'000)
+								else if (getllar_busy_waiting_switch == 1 && perf0.get() > getllar_evaluate_time && perf0.get() - getllar_evaluate_time >= getllar_spin_limit)
 								{
 									// Hidden value to force busy waiting
 									if (!g_cfg.core.spu_getllar_spin_optimization_disabled)
