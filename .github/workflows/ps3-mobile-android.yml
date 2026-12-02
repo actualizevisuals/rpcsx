@@ -24,6 +24,10 @@ jobs:
         include:
           - abi: arm64-v8a
             arch: armv8-a
+          # Newer phones: inline LSE atomics, dot product, FP16 etc. instead of the
+          # ARMv8.0 baseline. Selected in the app under the core update channel.
+          - abi: arm64-v8a
+            arch: armv8.5-a
 
     env:
       NDK_VERSION: "29.0.13113456"
