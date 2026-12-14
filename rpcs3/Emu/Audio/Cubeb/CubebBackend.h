@@ -45,6 +45,11 @@ private:
 
 	atomic_t<bool> m_reset_req = false;
 
+#ifdef ANDROID
+	// Last time Operational() checked that the stream still works (steady clock ticks)
+	atomic_t<s64> m_last_stream_check = 0;
+#endif
+
 	// Protected by callback mutex
 	std::string m_default_device{};
 

@@ -1,6 +1,7 @@
 #include "Emu/Audio/Cubeb/CubebBackend.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdarg>
 #include "util/logs.hpp"
 #include "Emu/Audio/audio_device_enumerator.h"
@@ -81,6 +82,28 @@ bool CubebBackend::Initialized()
 
 bool CubebBackend::Operational()
 {
+#ifdef ANDROID
+	// Cubeb's AAudio backend marks the stream as failed when Android disconnects it (e.g. the output switches
+	// between the speaker and Bluetooth headphones) but never reports it through state_cb, so the game stays
+	// silent. Such a stream refuses to report its position; detect that and request a new stream, which
+	// follows the current output device.
+	if (m_stream != nullptr && !m_reset_req.observe())
+	{
+		const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+
+		if (now - m_last_stream_check.observe() >= std::chrono::nanoseconds(std::chrono::milliseconds(250)).count())
+		{
+			m_last_stream_check = now;
+
+			if (u64 position = 0; cubeb_stream_get_position(m_stream, &position) != CUBEB_OK)
+			{
+				Cubeb.error("Stream stopped working (output device changed?), reopening it");
+				m_reset_req = true;
+			}
+		}
+	}
+#endif
+
 	return m_stream != nullptr && !m_reset_req.observe();
 }
 
