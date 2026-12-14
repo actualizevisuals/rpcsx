@@ -100,6 +100,12 @@ bool CubebBackend::Operational()
 				Cubeb.error("Stream stopped working (output device changed?), reopening it");
 				m_reset_req = true;
 			}
+			else if (const auto stamp = now / 10'000'000'000; stamp != m_last_stream_report)
+			{
+				// Every ~10s: shows whether audio actually flows to Android
+				m_last_stream_report = stamp;
+				Cubeb.notice("Stream: position=%u frames, callbacks=%u, filled=%u, playing=%d", position, m_cb_count.observe(), m_cb_filled.observe(), m_playing ? 1 : 0);
+			}
 		}
 	}
 #endif
@@ -478,8 +484,15 @@ long CubebBackend::data_cb(cubeb_stream* stream, void* user_ptr, void const* /* 
 
 	std::unique_lock lock(cubeb->m_cb_mutex, std::defer_lock);
 
+#ifdef ANDROID
+	cubeb->m_cb_count++;
+#endif
+
 	if (!cubeb->m_reset_req.observe() && lock.try_lock_for(std::chrono::microseconds{50}) && cubeb->m_write_callback && cubeb->m_playing)
 	{
+#ifdef ANDROID
+		cubeb->m_cb_filled++;
+#endif
 		if (stream != cubeb->m_stream)
 		{
 			// Cubeb.error("data_cb called with unknown stream");

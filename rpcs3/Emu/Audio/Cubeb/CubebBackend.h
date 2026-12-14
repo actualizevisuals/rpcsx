@@ -48,6 +48,9 @@ private:
 #ifdef ANDROID
 	// Last time Operational() checked that the stream still works (steady clock ticks)
 	atomic_t<s64> m_last_stream_check = 0;
+	s64 m_last_stream_report = 0;
+	atomic_t<u32> m_cb_count = 0;  // data callbacks received
+	atomic_t<u32> m_cb_filled = 0; // data callbacks that got game audio (not silence)
 #endif
 
 	// Protected by callback mutex
