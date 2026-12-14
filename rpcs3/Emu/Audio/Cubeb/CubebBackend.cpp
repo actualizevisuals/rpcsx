@@ -218,7 +218,15 @@ bool CubebBackend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSize
 		min_latency = 0;
 	}
 
-	const u32 stream_latency = std::max(static_cast<u32>(AUDIO_MIN_LATENCY * get_sampling_rate()), min_latency);
+	u32 stream_latency = std::max(static_cast<u32>(AUDIO_MIN_LATENCY * get_sampling_rate()), min_latency);
+
+#ifdef ANDROID
+	// Cubeb's AAudio backend uses the latency as the buffer capacity, and anything up to 4000 frames requests
+	// AAUDIO_PERFORMANCE_MODE_LOW_LATENCY. A 10 ms low-latency stream can stay silent over Bluetooth (seen on a
+	// Pixel 9 Pro Fold after a system update) while the speaker works. Ask for a regular stream instead; cellAudio
+	// buffers far more than this anyway, and Bluetooth adds much more latency on its own.
+	stream_latency = std::max<u32>(stream_latency, 4096);
+#endif
 
 	if (int err = cubeb_stream_init(m_ctx, &m_stream, "Main stream", nullptr, nullptr, device.handle, &stream_param, stream_latency, data_cb, state_cb, this))
 	{
